@@ -28,7 +28,7 @@ from typing import Dict, Optional
 # Import functions from manage_pipelines.py
 SCRIPT_DIR = Path(__file__).parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from manage_pipelines import load_nodes_csv, run_node as run_pipeline_node
+from manage_pipelines import load_nodes_csv, resolve_command, chain_ids
 
 app = Flask(__name__)
 CORS(app)  # Enable CORS for localhost requests
@@ -38,6 +38,19 @@ running_processes = {}
 process_lock = threading.Lock()
 
 NODES_CSV = SCRIPT_DIR.parent / "nodes.csv"
+# Output of background runs, so the admin page can show progress.
+LOG_DIR = SCRIPT_DIR / "logs"
+
+
+def log_path(node_id: str) -> Path:
+    return LOG_DIR / f"{node_id}.log"
+
+
+def log_tail(node_id: str, lines: int = 40) -> str:
+    path = log_path(node_id)
+    if not path.exists():
+        return ''
+    return '\n'.join(path.read_text(errors='replace').splitlines()[-lines:])
 
 # Standard library modules that don't need pip install
 STDLIB_MODULES = {
@@ -180,6 +193,7 @@ def run_node():
         node_id = data.get('node_id')
         command = data.get('command')
         working_directory = data.get('working_directory')
+        chain = bool(data.get('chain'))
         
         if not node_id:
             return jsonify({
@@ -239,21 +253,25 @@ def run_node():
         
         # Check if process is already running
         with process_lock:
-            if node_id in running_processes:
+            # Finished background runs stay listed for /status; only a live one blocks.
+            if running_processes.get(node_id, {}).get('status') == 'running':
                 return jsonify({
                     'success': False,
                     'error': f'Node {node_id} is already running'
                 }), 409
         
-        # For very_slow processes, run in background
+        command = resolve_command(command, work_path)
+
+        # Slow processes and chains run in the background; poll
+        # /api/nodes/<node_id>/status for progress and the log tail.
         processing_time = node.get('processing_time_est', '').lower()
-        is_long_running = processing_time in ['slow', 'very_slow']
+        is_long_running = processing_time in ['slow', 'very_slow'] or chain
         
         if is_long_running:
             # Run in background thread
             thread = threading.Thread(
                 target=run_node_background,
-                args=(node_id, command, str(work_path), node)
+                args=(node_id, command, str(work_path), node, chain)
             )
             thread.daemon = True
             thread.start()
@@ -263,7 +281,10 @@ def run_node():
                 'message': f'Node {node_id} started in background',
                 'node_id': node_id,
                 'status': 'running',
-                'processing_time': processing_time
+                'processing_time': processing_time,
+                'command': command,
+                'chain': chain_ids(node_id) if chain else [node_id],
+                'status_url': f'/api/nodes/{node_id}/status'
             }
             if dep_result['installed']:
                 response['dependencies_installed'] = dep_result['installed']
@@ -423,38 +444,67 @@ def run_node_sync(node_id: str, command: str, work_path: str, node: Dict, dep_re
         }), 500
 
 
-def run_node_background(node_id: str, command: str, work_path: str, node: Dict):
-    """Run a node in background thread."""
+def run_logged(node_id: str, command: str, work_path: str, log) -> int:
+    """Run one command, appending its output to the open log file."""
+    log.write(f"\n$ {command}\n  (in {work_path})\n")
+    log.flush()
+    result = subprocess.run(
+        command,
+        shell=True,
+        cwd=work_path,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        text=True
+    )
+    log.write(f"\n[{node_id}] exit {result.returncode}\n")
+    log.flush()
+    return result.returncode
+
+
+def run_node_background(node_id: str, command: str, work_path: str, node: Dict, chain: bool = False):
+    """Run a node in background thread, then its child nodes when chain is set."""
+    started_at = datetime.now().isoformat()
+    steps = []
     try:
         with process_lock:
             running_processes[node_id] = {
                 'status': 'running',
-                'started_at': datetime.now().isoformat()
+                'started_at': started_at,
+                'steps': steps
             }
         
-        # Execute command (no timeout for very_slow processes)
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=work_path,
-            capture_output=True,
-            text=True
-        )
+        LOG_DIR.mkdir(exist_ok=True)
+        with open(log_path(node_id), 'w') as log:
+            # No timeout: slow processes can run for hours.
+            code = run_logged(node_id, command, work_path, log)
+            steps.append({'node_id': node_id, 'returncode': code})
+            if chain and code == 0:
+                for child_id in chain_ids(node_id)[1:]:
+                    child = get_node_by_id(child_id) or {}
+                    child_path = str((SCRIPT_DIR.parent.parent / child.get('link', '')).resolve())
+                    child_cmd = resolve_command(child.get('python_cmds', ''), child_path)
+                    with process_lock:
+                        running_processes[node_id]['current'] = child_id
+                    code = run_logged(child_id, child_cmd, child_path, log)
+                    steps.append({'node_id': child_id, 'returncode': code})
+                    if code != 0:
+                        log.write(f"Chain stopped at {child_id}.\n")
+                        break
         
-        success = result.returncode == 0
+        success = code == 0
         
         # Handle auto_commit if enabled
         auto_commit_result = None
         if success and node.get('auto_commit', '').lower() == 'yes':
             auto_commit_result = handle_auto_commit(node, work_path)
         
-        # Store result (could be written to a file or database)
         with process_lock:
             running_processes[node_id] = {
                 'status': 'completed' if success else 'failed',
-                'started_at': running_processes[node_id]['started_at'],
+                'started_at': started_at,
                 'completed_at': datetime.now().isoformat(),
                 'success': success,
+                'steps': steps,
                 'auto_commit': auto_commit_result
             }
     
@@ -463,8 +513,9 @@ def run_node_background(node_id: str, command: str, work_path: str, node: Dict):
             running_processes[node_id] = {
                 'status': 'failed',
                 'error': str(e),
-                'started_at': running_processes.get(node_id, {}).get('started_at'),
-                'completed_at': datetime.now().isoformat()
+                'started_at': started_at,
+                'completed_at': datetime.now().isoformat(),
+                'steps': steps
             }
 
 
@@ -483,7 +534,8 @@ def get_node_status(node_id: str):
     return jsonify({
         'success': True,
         'node_id': node_id,
-        'status': status
+        'status': status,
+        'log_tail': log_tail(node_id)
     }), 200
 
 

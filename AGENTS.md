@@ -98,7 +98,30 @@ The Flask server (port 5001) provides:
 - **List Nodes**: `GET /api/nodes`
 - **Get Node**: `GET /api/nodes/<node_id>`
 - **Run Node**: `POST /api/nodes/run`
-- **Node Status**: `GET /api/nodes/<node_id>/status`
+- **Node Status**: `GET /api/nodes/<node_id>/status` (includes `log_tail` for background runs)
+
+`POST /api/nodes/run` takes `{"node_id", "command"?, "chain"?}`. With
+`"chain": true` it runs the node, then its child nodes (`parent_node` in
+nodes.csv) in the background, stopping at the first failure; the admin's
+"Then run ..." checkbox sets it. Background output goes to `flask/logs/<node_id>.log`.
+
+## CLI Agents
+
+Agents run the same nodes without the browser, from `data-pipeline/flask`:
+
+```bash
+python manage_pipelines.py list --json             # nodes, commands, parents
+python manage_pipelines.py info naics --json       # resolved command, folder, chain
+python manage_pipelines.py run naics -- 2023 --scope county,state,country --source bulk
+python manage_pipelines.py chain naics_validate    # validate, then publish
+```
+
+`run` and `chain` exit non-zero when a step fails. A `.py` command runs with
+the node folder's own `env/` Python when there is one.
+
+"Refresh NAICS" means: run `naics` for the needed years and scopes, then
+`chain naics_validate`. Review `community-data` changes before committing:
+row-order-only changes should be restored with `git checkout`.
 
 ## Pipeline Nodes Configuration
 
@@ -110,6 +133,7 @@ Pipeline nodes are defined in `data-pipeline/nodes.csv` with the following key f
 - `run_process_available`: `yes` to enable web execution
 - `processing_time_est`: `fast`, `medium`, `slow`, `very_slow`
 - `link`: Working directory path for execution
+- `parent_node`: Run this node after the named node in a chain
 
 ## Development Standards
 

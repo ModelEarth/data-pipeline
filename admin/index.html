@@ -108,6 +108,10 @@
             <button class="btn btn-lg btn-primary" id="runProcess" type="button"><span aria-hidden="true" style="font-size:14px; margin-right:6px;">&#9654;</span>Run Process</button>
             <span class="run-status" id="runStatus"></span>
           </div>
+          <label class="run-chain is-hidden" id="runChainWrap">
+            <input type="checkbox" id="runChain" checked>
+            Then run <span id="runChainList"></span>, stopping at the first failure
+          </label>
           <div class="run-banner is-hidden" id="flaskFallback">
             <div class="run-banner-content">
               <span class="run-banner-icon" aria-hidden="true">⚠</span>

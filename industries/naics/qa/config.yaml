@@ -1,0 +1,9 @@
+# NAICS output checks and publishing (validate.py, publish.py)
+ROOT: ../../../../community-data/industries/naics/US
+YEARS: 2016-2023
+LEVELS: 2,4,6
+# Folders to check. *-update folders are annual.py output; the others are the
+# published names that maps, models and community-data pages read.
+FOLDERS: county-update,state-update,country-update,county-totals-update,counties,states,country
+# publish.py copies only files that pass validation.
+DRY_RUN: false

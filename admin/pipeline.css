@@ -540,6 +540,19 @@ body.dark .row-edit-toast--error {
   color: var(--pipeline-muted);
 }
 
+.run-chain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--pipeline-muted);
+}
+
+.run-chain.is-hidden {
+  display: none;
+}
+
 .run-result {
   border-radius: 10px;
   padding: 12px;

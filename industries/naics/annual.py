@@ -140,6 +140,11 @@ def process_county_data(df, year, drop_fips=False):
     df['Employees'] = pd.to_numeric(df['Employees'], errors='coerce').fillna(0).astype(int)
     df['Payroll'] = pd.to_numeric(df['Payroll'], errors='coerce').fillna(0).astype(int)
 
+    # Census publishes three sectors as ranges (31-33, 44-45, 48-49). Keep
+    # them at level 2 under their first code, as the ZIP scope already does;
+    # filtering by string length used to drop them.
+    df = normalize_naics_range_codes(df)
+
     # Filter out NAICS code "00" (totals)
     df = df[df['Naics'] != '00']
 
@@ -152,8 +157,97 @@ def process_county_data(df, year, drop_fips=False):
     return df
 
 def filter_by_naics_level(df, naics_level):
-    """Filter dataframe to only include rows matching specified NAICS level"""
-    return df[df['Naics'].str.len() == naics_level]
+    """Rows whose NAICS code is exactly naics_level digits. Range codes such as
+    31-33 must be normalized first (normalize_naics_range_codes)."""
+    return df[df['Naics'].astype(str).str.fullmatch(rf'\d{{{int(naics_level)}}}')]
+
+# Sectors every complete 2-digit file must contain (manufacturing, retail,
+# transportation: the ones Census publishes as ranges).
+RANGE_SECTORS = {'31', '44', '48'}
+
+def missing_range_sectors(df):
+    """Range sectors absent from a level-2 frame (an empty set when complete)."""
+    return RANGE_SECTORS - set(df['Naics'].astype(str))
+
+# --- Bulk County Business Patterns files ---------------------------------
+# The Census API needs a key (requests without one are redirected to
+# missing_key.html). The same CBP data is published as yearly bulk files
+# that need no key; values match the API row for row. --source picks one.
+BULK_URL = "https://www2.census.gov/programs-surveys/cbp/datasets/{year}/cbp{yy}{geo}.zip"
+BULK_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+_bulk_frames = {}
+
+def get_bulk_cbp(year, geo):
+    """Yearly CBP bulk file as a DataFrame of strings; geo is co (county) or st (state).
+    Downloaded once into cache/ (not committed)."""
+    key = (year, geo)
+    if key in _bulk_frames:
+        return _bulk_frames[key]
+    import zipfile
+    os.makedirs(BULK_CACHE, exist_ok=True)
+    url = BULK_URL.format(year=year, yy=str(year)[2:], geo=geo)
+    path = os.path.join(BULK_CACHE, os.path.basename(url))
+    if not os.path.exists(path):
+        print(f"  Downloading {url}")
+        response = requests.get(url, timeout=600)
+        if response.status_code == 404:
+            print(f"  No bulk CBP file for {year} ({geo}): Census has not published County Business Patterns for {year} yet (about 18 months after the reference year)")
+            _bulk_frames[key] = None
+            return None
+        response.raise_for_status()
+        with open(path, 'wb') as f:
+            f.write(response.content)
+    with zipfile.ZipFile(path) as z:
+        name = [n for n in z.namelist() if n.lower().endswith(('.txt', '.csv'))][0]
+        df = pd.read_csv(z.open(name), dtype=str, encoding='latin-1')
+    df.columns = [c.lower() for c in df.columns]
+    # Legal form of organization: '-' is all forms combined (state files).
+    if 'lfo' in df.columns:
+        df = df[df['lfo'] == '-']
+    df = df.copy()
+    # 11---- -> 11, 1133// -> 1133, ------ -> 00 (total)
+    df['Naics'] = df['naics'].str.rstrip('-/').replace('', '00')
+    df = df.rename(columns={'est': 'Establishments', 'emp': 'Employees', 'ap': 'Payroll'})
+    for col in ['Establishments', 'Employees', 'Payroll']:
+        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
+    _bulk_frames[key] = df
+    return df
+
+def bulk_county_rows(state_fips, year):
+    df = get_bulk_cbp(year, 'co')
+    if df is None:
+        return None
+    df = df[(df['fipstate'] == f"{int(state_fips):02d}") & (df['fipscty'] != '999') & (df['Naics'] != '00')].copy()
+    df['Fips'] = df['fipstate'] + df['fipscty']
+    return df[['Fips', 'Naics', 'Establishments', 'Employees', 'Payroll']]
+
+def bulk_state_rows(state_fips, year):
+    df = get_bulk_cbp(year, 'st')
+    if df is None:
+        return None
+    df = df[(df['fipstate'] == f"{int(state_fips):02d}") & (df['Naics'] != '00')]
+    return df[['Naics', 'Establishments', 'Employees', 'Payroll']].copy()
+
+def get_state_cbp(fips, year, api_key=None):
+    """State-level CBP rows from the Census API (for=state), not summed from counties."""
+    naics_field = "NAICS2017" if year >= 2017 else "NAICS2012" if year >= 2012 else "NAICS2007" if year >= 2008 else "NAICS2002" if year >= 2003 else "NAICS1997"
+    url = f"https://api.census.gov/data/{year}/cbp?get={naics_field},ESTAB,EMP,PAYANN&for=state:{int(fips):02d}"
+    if year >= 2017:
+        url += "&LFO=001"
+    headers = {'x-api-key': api_key} if api_key else {}
+    try:
+        response = requests.get(url, headers=headers, timeout=120)
+        response.raise_for_status()
+        data = response.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        print(f"  Error fetching state data for FIPS {fips}, year {year}: {e}")
+        return None
+    df = pd.DataFrame(data[1:], columns=data[0]).rename(columns={naics_field: 'Naics', 'ESTAB': 'Establishments', 'EMP': 'Employees', 'PAYANN': 'Payroll'})
+    for col in ['Establishments', 'Employees', 'Payroll']:
+        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
+    df = normalize_naics_range_codes(df)
+    df = df[df['Naics'] != '00']
+    return df[['Naics', 'Establishments', 'Employees', 'Payroll']]
 
 def check_year_available(year, api_key=None, dataset="cbp"):
     """Check Census API availability for the selected year before processing."""
@@ -179,6 +273,8 @@ def check_year_available(year, api_key=None, dataset="cbp"):
 # Command-line argument parsing
 parser = argparse.ArgumentParser(description='Generate county-level NAICS data from Census CBP API')
 parser.add_argument('year', nargs='?', default=None, help='Census data year or comma-separated years (default: 2021)')
+# The admin form passes YEAR as --year.
+parser.add_argument('--year', dest='year_option', default=None, help=argparse.SUPPRESS)
 parser.add_argument('--naics-level', type=str, default=None, help='Industry level (2,4,6 or "all" for 2,4,6, default: all)')
 parser.add_argument('--scope', type=str, help='Scope(s) to run: zip, zip-totals, county, county-totals, state, country, or all. Comma-separated for multiple.')
 parser.add_argument('--zip-batch-size', type=int, default=50, help='Pre-2017 ZIP batching: max NAICS codes to fetch per run (default: 50)')
@@ -191,6 +287,7 @@ parser.add_argument('--state', type=str, help='Two-letter state code to process 
 parser.add_argument('--output-path', type=str, default=None, help='Output directory (default: ../../../community-data/industries/naics/US/county-update)')
 parser.add_argument('--api-key', type=str, help='Census API key (optional)')
 parser.add_argument('--skip-api-check', action='store_true', help='Skip Census API availability check (use if DNS is failing)')
+parser.add_argument('--source', choices=['auto', 'api', 'bulk'], default=None, help='County/state/country data: api (Census API, needs a key), bulk (yearly CBP files, no key), auto (api when a key is set, else bulk; default)')
 args = parser.parse_args()
 
 def load_config():
@@ -213,7 +310,7 @@ def parse_years(raw_year):
     return years
 
 default_year = 2021
-raw_year = args.year or config.get('YEAR', default_year)
+raw_year = args.year or args.year_option or config.get('YEAR', default_year)
 year_list = parse_years(raw_year)
 if not year_list:
     year_list = [str(default_year)]
@@ -223,6 +320,18 @@ args.naics_level = str(args.naics_level or config.get('NAICS_LEVEL', 'all'))
 args.state = args.state or config.get('STATE')
 args.output_path = args.output_path or config.get('OUTPUT_PATH', '../../../community-data/industries/naics/US/[scope]-update')
 args.api_key = args.api_key or config.get('API_KEY')
+
+def has_real_api_key(value):
+    value = str(value or '').strip()
+    return len(value) > 8 and value.lower() != 'optional'
+
+config_source = config.get('SOURCE', 'auto')
+if isinstance(config_source, dict):
+    config_source = config_source.get('selected', 'auto')
+args.source = args.source or config_source or 'auto'
+if args.source == 'auto':
+    args.source = 'api' if has_real_api_key(args.api_key) else 'bulk'
+print(f"County, state and country data source: {args.source}")
 state_fips_path = os.path.join(os.path.dirname(__file__), 'state-fips.csv')
 output_path_template = args.output_path
 
@@ -266,13 +375,11 @@ def aggregate_county_totals(df):
     df['Establishments'] = pd.to_numeric(df['Establishments'], errors='coerce').fillna(0)
     df['Employees'] = pd.to_numeric(df['Employees'], errors='coerce').fillna(0)
     df['Payroll'] = pd.to_numeric(df['Payroll'], errors='coerce').fillna(0)
-    df['PayrollWeighted'] = df['Payroll'] * df['Employees']
-    grouped = df.groupby('Fips', as_index=False)[['Establishments', 'Employees', 'PayrollWeighted']].sum()
-    grouped['Payroll'] = 0.0
-    nonzero = grouped['Employees'] > 0
-    grouped.loc[nonzero, 'Payroll'] = grouped.loc[nonzero, 'PayrollWeighted'] / grouped.loc[nonzero, 'Employees']
-    grouped['Payroll'] = grouped['Payroll'].round(0).astype(int)
-    grouped = grouped.drop(columns=['PayrollWeighted'])
+    # Payroll is total annual payroll ($1,000s), so it sums like the others.
+    # (It was once an employee-weighted average of totals, which has no meaning.)
+    grouped = df.groupby('Fips', as_index=False)[['Establishments', 'Employees', 'Payroll']].sum()
+    for col in ['Establishments', 'Employees', 'Payroll']:
+        grouped[col] = grouped[col].round(0).astype(int)
     return grouped[['Fips', 'Establishments', 'Employees', 'Payroll']]
 
 def run_countytotal_from_outputs(year, county_output_path, output_path, state_filter=None):
@@ -322,7 +429,7 @@ def write_countytotal_results(results, output_path, levels):
         file_size_formatted = format_size(file_info['file_size'])
         files_section += f"- `{file_info['filename']}` - {file_info['rows']:,} rows, {file_size_formatted}\n"
         total_files += 1
-    columns_block = "- Fips (5-digit county FIPS code)\n- Establishments (sum across NAICS)\n- Employees (sum across NAICS)\n- Payroll (weighted by employees)"
+    columns_block = "- Fips (5-digit county FIPS code)\n- Establishments (sum across NAICS)\n- Employees (sum across NAICS)\n- Payroll (sum across NAICS, $1,000s)"
     results_content = f"""# Results - County Totals CBP Data
 
 **Last successful completion:** {end_time_str}
@@ -768,7 +875,8 @@ def run_scope(year, scope_selected, effective_years):
     print(f"Started: {start_time_str}")
 
     check_dataset = zip_dataset if scope_selected in ["zip", "zip-totals"] else "cbp"
-    if not args.skip_api_check:
+    uses_api = scope_selected in ["zip", "zip-totals"] or args.source == "api"
+    if not args.skip_api_check and uses_api:
         if not (args.zip_export_only and scope_selected in ["zip", "zip-totals"] and year < 2017):
             if not check_year_available(year, args.api_key, dataset=check_dataset):
                 return
@@ -1022,13 +1130,18 @@ Each output file contains zipcode metrics with the following columns:
     # Load state FIPS codes
     try:
         state_fips = pd.read_csv(state_fips_path, usecols=['StateName', 'State', 'FIPS'])
-        state_fips = state_fips.head(50)  # Limit to 50 US states, not territories
+        # The 50 states and DC (FIPS 56 and under), not territories. This was
+        # head(50), which dropped Wyoming because DC is in the list.
+        state_fips = state_fips[pd.to_numeric(state_fips['FIPS'], errors='coerce') <= 56]
     except FileNotFoundError:
         print(f"Error: Could not find state FIPS file at {state_fips_path}")
         return
 
-    # Filter to single state if specified
-    if args.state:
+    # Filter to single state if specified. The country file covers every
+    # state, so --state would overwrite it with one state's rows.
+    if args.state and scope_selected == "country":
+        print("Country scope covers all states; ignoring --state.")
+    elif args.state:
         state_fips = state_fips[state_fips['State'] == args.state.upper()]
         if state_fips.empty:
             print(f"Error: State code '{args.state}' not found")
@@ -1039,6 +1152,7 @@ Each output file contains zipcode metrics with the following columns:
 
     # Track results for summary
     all_results = []
+    validation_warnings = []
     total_files = 0
     country_level_frames = {lvl: [] for lvl in levels_to_process} if scope_selected == "country" else None
 
@@ -1054,13 +1168,18 @@ Each output file contains zipcode metrics with the following columns:
             if not os.path.exists(state_dir):
                 os.makedirs(state_dir)
 
-        raw_df = get_county_cbp(fips, state_name, year, args.api_key)
-
-        if raw_df is None or raw_df.empty:
-            print(f"  No data available for {state_code}")
-            continue
-
-        processed_df = process_county_data(raw_df, year, drop_fips=(scope_selected == "state"))
+        # State and country files use state-level CBP rows (official state
+        # values); summing county rows would miss what counties withhold.
+        if scope_selected in ("state", "country"):
+            processed_df = bulk_state_rows(fips, year) if args.source == "bulk" else get_state_cbp(fips, year, args.api_key)
+        elif args.source == "bulk":
+            processed_df = bulk_county_rows(fips, year)
+        else:
+            raw_df = get_county_cbp(fips, state_name, year, args.api_key)
+            if raw_df is None or raw_df.empty:
+                print(f"  No data available for {state_code}")
+                continue
+            processed_df = process_county_data(raw_df, year)
 
         if processed_df is None or processed_df.empty:
             print(f"  No data after processing for {state_code}")
@@ -1086,8 +1205,18 @@ Each output file contains zipcode metrics with the following columns:
                 print(f"  No data for level {level}")
                 continue
 
-            filename = f"US-{state_code}-naics{level}-{scope_selected}-{year}.csv"
+            # State files keep their established name, without the scope.
+            if scope_selected == "state":
+                filename = f"US-{state_code}-naics{level}-{year}.csv"
+            else:
+                filename = f"US-{state_code}-naics{level}-{scope_selected}-{year}.csv"
+            if int(level) == 2 and missing_range_sectors(level_df):
+                warning = f"{filename} lacks sectors {', '.join(sorted(missing_range_sectors(level_df)))}"
+                print(f"  WARNING: {warning}")
+                validation_warnings.append(warning)
             filepath = os.path.join(state_dir, filename)
+            # Stable row order, so reruns only show real changes in git.
+            level_df = level_df.sort_values([c for c in ('Fips', 'Naics') if c in level_df.columns], kind='stable')
             level_df.to_csv(filepath, index=False)
 
             file_size = os.path.getsize(filepath)
@@ -1112,7 +1241,7 @@ Each output file contains zipcode metrics with the following columns:
             frames = country_level_frames.get(level, [])
             if not frames:
                 continue
-            combined = pd.concat(frames, ignore_index=True)
+            combined = pd.concat(frames, ignore_index=True).sort_values(['State', 'Naics'], kind='stable')
             filename = f"US-naics{level}-{scope_selected}-{year}.csv"
             filepath = os.path.join(output_path, filename)
             combined.to_csv(filepath, index=False)
@@ -1150,7 +1279,7 @@ Each output file contains zipcode metrics with the following columns:
             file_size_formatted = format_size(file_info['file_size'])
             files_section += f"- **Level {file_info['level']}**: `{file_info['filename']}` - {file_info['rows']:,} rows, {file_size_formatted}\n"
 
-    scope_arg = f" --scope {scope_selected}"
+    scope_arg = f" --scope {scope_selected} --source {args.source}"
     state_filter = f" --state {args.state}" if args.state else ""
     api_key_value = str(args.api_key).strip() if args.api_key is not None else ""
     api_key_arg = f" --api-key {api_key_value}" if api_key_value and len(api_key_value) > 8 and api_key_value.lower() != "optional" else ""
@@ -1159,7 +1288,7 @@ Each output file contains zipcode metrics with the following columns:
     else:
         command_used = f"python annual.py {year}{scope_arg} --naics-level {args.naics_level}{state_filter} --output-path {output_path}{api_key_arg}"
 
-    processing_scope = f"Single state: {args.state.upper()}" if args.state else f"All 50 states"
+    processing_scope = f"Single state: {args.state.upper()}" if args.state and scope_selected != "country" else "All 50 states and DC"
     states_processed = len(state_fips) if scope_selected in ["county", "state", "country"] else len(all_results)
     total_files_report = total_files * (len(effective_years) if len(effective_years) > 1 else 1)
     columns_block = "- Naics (NAICS code at specified level)\n- Establishments (number of establishments)\n- Employees (total employees)\n- Payroll (total annual payroll in $1000s)"
@@ -1173,6 +1302,8 @@ Each output file contains zipcode metrics with the following columns:
     filename_convention = (
         f"US-naics<level>-{scope_selected}-<year>.csv"
         if scope_selected == "country"
+        else "US-<STATE>-naics<level>-<year>.csv"
+        if scope_selected == "state"
         else f"US-<STATE>-naics<level>-{scope_selected}-<year>.csv"
     )
 
@@ -1193,7 +1324,9 @@ Each output file contains zipcode metrics with the following columns:
 - **Total files generated:** {total_files_report}
 - **NAICS levels processed:** {', '.join([str(l) for l in levels_to_process])}
 - **Census years:** {census_years_str}
+- **Data source:** {"Census CBP bulk files (www2.census.gov, no key)" if args.source == "bulk" else "Census CBP API"}
 - **Total output size:** {total_size_formatted}
+- **Validation:** {"; ".join(validation_warnings) if validation_warnings else "every level-2 file includes sectors 31, 44 and 48"}
 
 ### Generated Files
 {files_section}
@@ -1221,6 +1354,11 @@ Each output file contains CBP data with the following columns:
 
 **Data Source:** Census Bureau County Business Patterns (CBP) API
 """
+
+    if total_files == 0:
+        # Keep the last real run's summary (e.g. a year Census hasn't published).
+        print(f"\nNo files generated for {year}; {os.path.basename(results_file)} left unchanged.")
+        return
 
     with open(results_file, 'w') as f:
         f.write(results_content)

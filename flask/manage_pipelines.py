@@ -11,12 +11,18 @@ Usage:
     python manage_pipelines.py run <node_id>           # Run a specific pipeline node
     python manage_pipelines.py status                  # Show status of all pipelines
     python manage_pipelines.py dependencies <node_id>  # Show dependencies for a node
+    python manage_pipelines.py chain <node_id>         # Run a node, then its child nodes (parent_node)
+    python manage_pipelines.py run <node_id> -- <args> # Pass extra arguments to the node's command
+
+Add --json to list, info or chain for output that CLI agents can parse.
+Run and chain exit non-zero when a step fails, so an agent can stop there.
 """
 
 import csv
 import json
 import os
 import sys
+import shlex
 import subprocess
 from pathlib import Path
 from datetime import datetime
@@ -26,6 +32,54 @@ from typing import Dict, List, Optional
 SCRIPT_DIR = Path(__file__).parent
 NODES_CSV = SCRIPT_DIR.parent / "nodes.csv"
 NODES_JSON = SCRIPT_DIR.parent / "nodes.json"
+# nodes.csv links start at the webroot (e.g. data-pipeline/industries/naics).
+WEBROOT = SCRIPT_DIR.parent.parent
+
+
+def node_work_path(node: Dict) -> Path:
+    return (WEBROOT / node.get('link', '')).resolve()
+
+
+def resolve_command(command: str, work_path) -> str:
+    """Run .py commands with a Python interpreter.
+
+    Uses the node folder's own env/ when it has one, so each node keeps its
+    pinned packages; otherwise the interpreter running this script.
+    """
+    parts = shlex.split(command)
+    if not parts:
+        return command
+    local = Path(work_path) / "env" / "bin" / "python"
+    python = str(local) if local.exists() else sys.executable
+    if parts[0].endswith('.py'):
+        parts = [python] + parts
+    elif parts[0] in ('python', 'python3'):
+        parts[0] = python
+    return shlex.join(parts)
+
+
+def child_nodes(node_id: str, nodes: Optional[List[Dict]] = None) -> List[Dict]:
+    """Nodes whose parent_node is node_id, in run order."""
+    nodes = nodes if nodes is not None else load_nodes_csv()
+    kids = [n for n in nodes if (n.get('parent_node') or '').strip() == node_id]
+    return sorted(kids, key=lambda n: int(n.get('order') or 0))
+
+
+def chain_ids(node_id: str, nodes: Optional[List[Dict]] = None) -> List[str]:
+    """node_id followed by its descendants, depth first."""
+    nodes = nodes if nodes is not None else load_nodes_csv()
+    ids, seen = [], set()
+
+    def walk(nid):
+        if nid in seen:
+            return
+        seen.add(nid)
+        ids.append(nid)
+        for kid in child_nodes(nid, nodes):
+            walk(kid['node_id'])
+
+    walk(node_id)
+    return ids
 
 
 def load_nodes_csv() -> List[Dict]:
@@ -51,9 +105,13 @@ def load_nodes_json() -> Dict:
         return json.load(f)
 
 
-def list_all_pipelines():
+def list_all_pipelines(as_json: bool = False):
     """List all available pipeline nodes."""
     nodes = load_nodes_csv()
+    if as_json:
+        keys = ('node_id', 'name', 'description', 'type', 'link', 'python_cmds', 'processing_time_est', 'parent_node', 'run_process_available')
+        print(json.dumps([{k: n.get(k, '') for k in keys} for n in nodes], indent=1))
+        return
     
     print("\n" + "="*80)
     print("MODEL.EARTH DATA PIPELINE NODES")
@@ -83,13 +141,20 @@ def list_all_pipelines():
     print("="*80 + "\n")
 
 
-def show_node_info(node_id: str):
+def show_node_info(node_id: str, as_json: bool = False):
     """Show detailed information for a specific node."""
     nodes = load_nodes_csv()
     
     node = next((n for n in nodes if n.get('node_id') == node_id), None)
     if not node:
         print(f"Error: Node '{node_id}' not found")
+        sys.exit(1)
+    if as_json:
+        info = dict(node)
+        info['work_path'] = str(node_work_path(node))
+        info['resolved_command'] = resolve_command(node.get('python_cmds', ''), node_work_path(node))
+        info['chain'] = chain_ids(node_id, nodes)
+        print(json.dumps(info, indent=1))
         return
     
     print("\n" + "="*80)
@@ -179,32 +244,29 @@ def show_dependencies(node_id: str):
     print("\n" + "="*80 + "\n")
 
 
-def run_node(node_id: str, dry_run: bool = False):
-    """Run a specific pipeline node."""
+def run_node(node_id: str, dry_run: bool = False, extra_args: Optional[List[str]] = None) -> int:
+    """Run a specific pipeline node. Returns the exit code."""
     nodes = load_nodes_csv()
     
     node = next((n for n in nodes if n.get('node_id') == node_id), None)
     if not node:
         print(f"Error: Node '{node_id}' not found")
-        return
+        return 1
     
-    working_dir = node.get('link', '')
     command = node.get('python_cmds', '')
     
     if not command:
         print(f"Error: No command specified for node '{node_id}'")
-        return
+        return 1
     
-    # Resolve working directory path
-    if working_dir.startswith('../'):
-        # Relative to data-pipeline directory
-        work_path = SCRIPT_DIR / working_dir
-    else:
-        work_path = SCRIPT_DIR / working_dir
+    work_path = node_work_path(node)
+    if extra_args:
+        command = f"{command} {shlex.join(extra_args)}"
+    command = resolve_command(command, work_path)
     
     if not work_path.exists():
-        print(f"Warning: Working directory does not exist: {work_path}")
-        print(f"Attempting to run anyway...")
+        print(f"Error: Working directory does not exist: {work_path}")
+        return 1
     
     print("\n" + "="*80)
     print(f"RUNNING NODE: {node.get('name', node_id)} ({node_id})")
@@ -215,12 +277,11 @@ def run_node(node_id: str, dry_run: bool = False):
     
     if dry_run:
         print("\n[DRY RUN] Would execute command above")
-        return
+        return 0
     
-    print("\nStarting execution...\n")
+    print("\nStarting execution...\n", flush=True)
     
     try:
-        # Change to working directory and run command
         result = subprocess.run(
             command,
             shell=True,
@@ -232,11 +293,32 @@ def run_node(node_id: str, dry_run: bool = False):
             print(f"\n✓ Node '{node_id}' completed successfully")
         else:
             print(f"\n✗ Node '{node_id}' exited with code {result.returncode}")
-            sys.exit(result.returncode)
+        return result.returncode
             
     except Exception as e:
         print(f"\n✗ Error running node '{node_id}': {e}")
-        sys.exit(1)
+        return 1
+
+
+def run_chain(node_id: str, dry_run: bool = False, as_json: bool = False) -> int:
+    """Run node_id and then each child node; stop at the first failure."""
+    ids = chain_ids(node_id)
+    if len(ids) == 1 and not any(n.get('node_id') == node_id for n in load_nodes_csv()):
+        print(f"Error: Node '{node_id}' not found")
+        return 1
+    print(f"Chain: {' -> '.join(ids)}")
+    steps = []
+    code = 0
+    for nid in ids:
+        started = datetime.now().isoformat(timespec='seconds')
+        code = run_node(nid, dry_run=dry_run)
+        steps.append({'node_id': nid, 'returncode': code, 'started_at': started})
+        if code != 0:
+            print(f"Chain stopped at '{nid}'.")
+            break
+    if as_json:
+        print(json.dumps({'chain': ids, 'steps': steps, 'success': code == 0}, indent=1))
+    return code
 
 
 def show_status():
@@ -285,36 +367,39 @@ def show_status():
 
 def main():
     """Main entry point."""
-    if len(sys.argv) < 2:
+    argv = sys.argv[1:]
+    extra_args = []
+    if '--' in argv:
+        cut = argv.index('--')
+        argv, extra_args = argv[:cut], argv[cut + 1:]
+    as_json = '--json' in argv
+    dry_run = '--dry-run' in argv
+    argv = [a for a in argv if a not in ('--json', '--dry-run')]
+    if not argv:
         print(__doc__)
         sys.exit(1)
     
-    command = sys.argv[1].lower()
+    command = argv[0].lower()
+    node_id = argv[1] if len(argv) > 1 else None
     
     if command == 'list':
-        list_all_pipelines()
-    
-    elif command == 'info':
-        if len(sys.argv) < 3:
-            print("Usage: python manage_pipelines.py info <node_id>")
-            sys.exit(1)
-        show_node_info(sys.argv[2])
-    
-    elif command == 'run':
-        if len(sys.argv) < 3:
-            print("Usage: python manage_pipelines.py run <node_id> [--dry-run]")
-            sys.exit(1)
-        dry_run = '--dry-run' in sys.argv
-        run_node(sys.argv[2], dry_run=dry_run)
+        list_all_pipelines(as_json)
     
     elif command == 'status':
         show_status()
     
-    elif command == 'dependencies':
-        if len(sys.argv) < 3:
-            print("Usage: python manage_pipelines.py dependencies <node_id>")
+    elif command in ('info', 'run', 'chain', 'dependencies'):
+        if not node_id:
+            print(f"Usage: python manage_pipelines.py {command} <node_id>")
             sys.exit(1)
-        show_dependencies(sys.argv[2])
+        if command == 'info':
+            show_node_info(node_id, as_json)
+        elif command == 'run':
+            sys.exit(run_node(node_id, dry_run=dry_run, extra_args=extra_args))
+        elif command == 'chain':
+            sys.exit(run_chain(node_id, dry_run=dry_run, as_json=as_json))
+        else:
+            show_dependencies(node_id)
     
     else:
         print(f"Unknown command: {command}")

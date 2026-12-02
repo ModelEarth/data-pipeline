@@ -23,3 +23,6 @@ experiments/*.tar.gz
 data-pipe-csv
 __pycache__
 .~lock.*#
+# CBP bulk downloads (annual.py --source bulk)
+industries/naics/cache/
+flask/logs/

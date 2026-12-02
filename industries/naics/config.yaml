@@ -4,6 +4,10 @@ NAICS_LEVEL: all
 STATE:
 OUTPUT_PATH: ../../../community-data/industries/naics/US/[scope]-update
 API_KEY: optional
+# bulk: yearly Census CBP files, no key. api: Census API (needs API_KEY). auto: api when a key is set.
+SOURCE:
+  options: auto,bulk,api
+  selected: bulk
 SCOPE:
   options: zip,ziptotal,county,state,country,all
   selected: county

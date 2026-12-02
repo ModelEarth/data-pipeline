@@ -124,6 +124,30 @@ Following existing zipcodes.py pattern:
 6. [ ] Test with small state sample
 7. [ ] Full implementation and documentation
 
+## Retiring the publish step
+
+`qa/publish.py` (node `naics_publish`) copies validated `annual.py` output from
+the `*-update` folders to the published names that pages read:
+
+| annual.py writes | publish.py copies to |
+|---|---|
+| `county-update/{ST}/US-{ST}-naics{L}-county-{Y}.csv` | `counties/{ST}/US-{ST}-census-naics{L}-counties-{Y}.csv` |
+| `state-update/{ST}/US-{ST}-naics{L}-{Y}.csv` | `states/{ST}/US-{ST}-census-naics{L}-{Y}.csv` |
+| `country-update/US-naics{L}-country-{Y}.csv` (`State` column) | `country/US-census-naics{L}-{Y}.csv` (2-digit `Fips` column) |
+
+It exists because readers still use the published names. The main one is
+`localsite/js/naics.js`:
+- `getIndustryLocFileString()` builds `industries/naics/US/country/US-census-naics{catsize}-{year}.csv`.
+- `loadIndustryRows()` keys each row by `row.Fips` (state FIPS) to find state abbreviations, and filters with `row.Fips === stateFips`. `country-update` has a `State` abbreviation column instead, which is why publish.py converts `State` to `Fips`.
+
+Other readers of the published names: `requests/gallery/industries-prompt.py`
+(`counties/`) and `next-mission/pipeline/sources.json` (`counties/`).
+
+To retire the step:
+- [ ] Point `getIndustryLocFileString()` at `country-update/US-naics{catsize}-country-{year}.csv` and read `row.State` directly, or have `annual.py` write a `Fips` column in country output.
+- [ ] Point the other readers at `county-update/` and `state-update/`.
+- [ ] Keep the published-name folders in community-data until links from outside the webroot have moved, then stop running `naics_publish` and remove its nodes.csv row. Keep `naics_validate`.
+
 ## Questions to Resolve
 
 1. Should we create one unified script (cbp.py) or separate scripts for counties/states/country?

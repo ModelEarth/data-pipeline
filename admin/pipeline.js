@@ -87,8 +87,36 @@
     }
   }
 
+  // project/js/input-tabs.js provides the Overview/Fields/Yaml/Notes tabs. Webroots
+  // without the project repo (CloudRoot) get this stand-in, which shows every section.
+  function inputTabs() {
+    if (window.InputTabs) return window.InputTabs;
+    return {
+      resolveInputMode: () => 'all',
+      renderInputTabs: () => {},
+      getMode: () => 'all',
+      applyInputSectionVisibility: (opts) => {
+        const show = (id, visible) => {
+          const el = document.getElementById(id);
+          if (el) el.classList.toggle('is-hidden', !visible);
+        };
+        show('overviewSection', true);
+        show('detailConfig', true);
+        show('rawConfigSection', Boolean(opts.hasYaml));
+        show('adminNoteSection', Boolean(opts.hasNotes));
+        const save = document.getElementById('rawConfigSaveSection');
+        if (save && opts.hasSave) {
+          const savedOnly = !opts.isDirty && opts.savedMessage === 'Saved config.yaml';
+          save.classList.toggle('is-hidden', !(opts.isDirty || savedOnly));
+          const saveBtn = document.getElementById('saveRawConfig');
+          if (saveBtn) saveBtn.classList.toggle('is-hidden', !opts.isDirty);
+        }
+      },
+    };
+  }
+
   function resolveInputMode(inputValue) {
-    return window.InputTabs.resolveInputMode(inputValue);
+    return inputTabs().resolveInputMode(inputValue);
   }
 
   function normalizeYamlForCompare(text) {
@@ -141,12 +169,12 @@
   }
 
   function renderInputTabs() {
-    window.InputTabs.renderInputTabs();
-    state.inputMode = window.InputTabs.getMode();
+    inputTabs().renderInputTabs();
+    state.inputMode = inputTabs().getMode();
   }
 
   function applyInputSectionVisibility() {
-    window.InputTabs.applyInputSectionVisibility({
+    inputTabs().applyInputSectionVisibility({
       hasYaml: Boolean((state.rawConfigText || '').trim()),
       hasNotes: Boolean((state.adminNotePath || '').trim()),
       hasSave: true,
@@ -171,6 +199,36 @@
       return;
     }
     btn.innerHTML = '<span aria-hidden="true" style="font-size:14px; margin-right:6px;">&#9654;</span>Run Process';
+  }
+
+  // Child nodes (nodes.csv parent_node) run after this one when chained.
+  function chainAfter(nodeId) {
+    const ids = [];
+    const walk = (id) => {
+      state.nodes
+        .filter((n) => String(n.parent_node || '').trim() === id)
+        .sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
+        .forEach((n) => {
+          if (ids.includes(n.node_id) || n.node_id === nodeId) return;
+          ids.push(n.node_id);
+          walk(n.node_id);
+        });
+    };
+    walk(nodeId);
+    return ids;
+  }
+
+  // Background runs (slow nodes and chains) answer 202; poll Flask until done.
+  async function pollRunStatus(nodeId, onUpdate) {
+    const statusUrl = `${FLASK_SERVER_URL}/api/nodes/${encodeURIComponent(nodeId)}/status`;
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const response = await fetch(statusUrl);
+      const result = await response.json().catch(() => ({}));
+      const status = (result.status && result.status.status) || 'unknown';
+      onUpdate(result);
+      if (status !== 'running') return result;
+    }
   }
 
   function buildNodeUrl(link) {
@@ -1866,6 +1924,11 @@
           node.run_process_available.toLowerCase() === 'no');
       runBtn.disabled = runDisabled || state.isRunning;
       setRunButtonLabel(runBtn, state.isRunning);
+      const chainWrap = document.getElementById('runChainWrap');
+      const chainList = document.getElementById('runChainList');
+      const followOn = node ? chainAfter(node.node_id) : [];
+      if (chainWrap) chainWrap.classList.toggle('is-hidden', !followOn.length);
+      if (chainList) chainList.textContent = followOn.join(' → ');
       runBtn.onclick = async () => {
         const missingRequiredFields = getMissingRequiredFields();
         if (missingRequiredFields.length) {
@@ -1902,9 +1965,26 @@
               node_id: node.node_id,
               command,
               working_directory: normalizeNodeLink(node.link),
+              chain: Boolean(followOn.length && document.getElementById('runChain')?.checked),
             }),
           });
-          const result = await response.json();
+          let result = await response.json();
+          if (response.status === 202 && state.flaskAvailable === true) {
+            const steps = (result.chain || [node.node_id]).join(' → ');
+            if (runResult) runResult.classList.remove('is-hidden');
+            const done = await pollRunStatus(node.node_id, (update) => {
+              const current = update.status && update.status.current;
+              if (runStatus) runStatus.textContent = `Running ${current || node.node_id} (${steps})...`;
+              if (runResultText) runResultText.textContent = update.log_tail || '';
+            });
+            const status = done.status || {};
+            const failedStep = (status.steps || []).find((step) => step.returncode !== 0);
+            result = {
+              success: status.status === 'completed',
+              output: done.log_tail || '',
+              error: status.error || (failedStep ? `Stopped at ${failedStep.node_id} (exit ${failedStep.returncode})` : ''),
+            };
+          }
           if (runResultText) {
             runResultText.textContent = result.output || result.stderr || result.error || '';
           }
@@ -1913,7 +1993,7 @@
             runResult.classList.add(result.success ? 'success' : 'error');
           }
           if (runStatus) {
-            runStatus.textContent = result.success ? '✅ Success' : '❌ Failed';
+            runStatus.textContent = result.success ? '✅ Success' : `❌ Failed${result.error ? `: ${result.error}` : ''}`;
           }
         } catch (err) {
           if (runResultText) {
